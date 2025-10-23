@@ -1,0 +1,231 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Live Interview Assistant</title>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 18px; max-width: 900px; margin:auto; }
+    button { padding: 10px 16px; margin-right:8px; }
+    #transcript { border:1px solid #ccc; min-height:160px; padding:12px; margin-top:12px; white-space:pre-wrap; }
+    #response { border:1px solid #8bc34a; min-height:120px; padding:12px; margin-top:12px; background:#f6fff2; white-space:pre-wrap;}
+    .small { font-size:0.9rem; color:#666; }
+    .error { color: #d32f2f; }
+    .warning { color: #ed6c02; }
+    .input-box { width: 100%; min-height: 60px; margin: 8px 0; padding: 8px; border: 1px solid #ccc; }
+    .status { font-size: 0.9rem; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <h2>Live Interview Assistant</h2>
+  <p class="small">Best used in Chrome. This uses the browser SpeechRecognition API for live transcription. For longer sessions you can still use this page continuously.</p>
+
+  <div>
+    <button id="startRec">Start Transcription</button>
+    <button id="stopRec">Stop Transcription</button>
+    <button id="send">Send to Assistant</button>
+    <button id="speakResp">Speak Answer</button>
+    <label style="margin-left:12px;"><input id="autoSendStart" type="checkbox"> Auto-send when you say "start"</label>
+  </div>
+  <div id="micStatus" class="status"></div>
+
+  <h3>Live Transcript</h3>
+  <!-- make transcript editable so the user can correct / type -->
+  <div id="transcript" contenteditable="true" spellcheck="true" aria-label="Editable transcript">No transcript yet.</div>
+  <div class="small" style="margin-top:6px;">
+    You can edit the transcript directly or type if microphone is unavailable.
+    Press Enter to send.
+  </div>
+
+  <h3>Assistant Response</h3>
+  <div id="response">No response yet.</div>
+
+  <script>
+    // --- Settings ---
+    const API_BASE = "http://localhost:8000"; // backend
+    let userEdited = false; // true when user has manually changed the transcript
+    const transcriptEl = () => document.getElementById('transcript');
+ 
+    // --- SpeechRecognition setup (Chrome) ---
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if(!SpeechRecognition){
+      updateMicStatus("💡 Speech recognition not available in this browser. You can still type.", true);
+      document.getElementById('startRec').disabled = true;
+      document.getElementById('stopRec').disabled = true;
+    }
+ 
+    let rec, recognizing = false;
+    let fullTranscript = "";
+    let interimTranscript = "";
+    let autoSend = false;
+    let micError = false;
+ 
+    // sync typed edits to internal transcript and mark edited state
+    document.addEventListener("DOMContentLoaded", () => {
+      const el = transcriptEl();
+      el.addEventListener("input", () => {
+        userEdited = true;
+        fullTranscript = el.innerText || "";
+      });
+      // allow paste/blur to also update internal state
+      el.addEventListener("blur", () => {
+        fullTranscript = el.innerText || "";
+      });
+    });
+ 
+    if(SpeechRecognition){
+      rec = new SpeechRecognition();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = 'en-US';
+ 
+      rec.onresult = (ev) => {
+        interimTranscript = "";
+        for (let i = ev.resultIndex; i < ev.results.length; ++i) {
+          const r = ev.results[i];
+          if (r.isFinal) {
+            fullTranscript += r[0].transcript + ' ';
+            // check for voice-trigger words
+            const last = r[0].transcript.trim().toLowerCase();
+            if (autoSend && last.includes("start")) {
+              sendToAssistant();
+            }
+            if (last.includes("send")) {
+              sendToAssistant();
+            }
+          } else {
+            interimTranscript += r[0].transcript;
+          }
+        }
+        // update the UI only if the user is not actively typing in the transcript element
+        const el = transcriptEl();
+        if (document.activeElement !== el && !userEdited) {
+          renderTranscript();
+        } else {
+          // keep internal transcript in sync so sending works, but avoid overwriting visible content while focused
+          fullTranscript = (el.innerText || "") + " " + interimTranscript;
+        }
+      };
+ 
+      rec.onerror = (e) => {
+        console.error("SpeechRecognition error", e);
+        micError = true;
+        
+        let msg = "❌ Microphone error: ";
+        switch(e.error) {
+          case 'not-allowed':
+          case 'permission-denied':
+            msg += "Microphone access denied. You can still type.";
+            break;
+          case 'no-speech':
+            msg += "No speech detected. Please try again.";
+            break;
+          case 'audio-capture':
+            msg += "Microphone in use (maybe by another app?) or not found. You can still type.";
+            break;
+          default:
+            msg += `${e.error}. You can still type.`;
+        }
+        
+        updateMicStatus(msg, true);
+        document.getElementById('startRec').disabled = true;
+        
+        // Auto-stop if error
+        if(recognizing) {
+          rec.stop();
+          recognizing = false;
+        }
+      };
+
+      rec.onstart = () => {
+        micError = false;
+        updateMicStatus("🎤 Listening...");
+      };
+
+      rec.onend = () => {
+        recognizing = false;
+        document.getElementById('startRec').disabled = false;
+        if(!micError) {
+          updateMicStatus("⏹️ Stopped listening");
+        }
+      };
+    }
+ 
+    function renderTranscript(){
+      const el = transcriptEl();
+      // Render combined text, but don't steal focus if user is typing
+      const combined = (fullTranscript + '\n' + interimTranscript).trim() || "No transcript yet.";
+      if (document.activeElement !== el) {
+        el.innerText = combined;
+      }
+    }
+ 
+    document.getElementById('startRec').onclick = () => {
+      if (!rec) return alert('Speech recognition not available');
+      try {
+        fullTranscript = "";
+        interimTranscript = "";
+        userEdited = false;
+        rec.start();
+        recognizing = true;
+        document.getElementById('startRec').disabled = true;
+      } catch(err) {
+        console.error(err);
+        updateMicStatus("❌ Couldn't start microphone. Maybe it's in use? You can still type.", true);
+      }
+    };
+ 
+    document.getElementById('stopRec').onclick = () => {
+      if (!rec) return;
+      rec.stop();
+      recognizing = false;
+      document.getElementById('startRec').disabled = false;
+    };
+ 
+    document.getElementById('send').onclick = sendToAssistant;
+    document.getElementById('speakResp').onclick = speakResponse;
+    document.getElementById('autoSendStart').onchange = (e) => { autoSend = e.target.checked; };
+ 
+    async function sendToAssistant(){
+      // Prefer the user-edited transcript content if present
+      const el = transcriptEl();
+      const text = (el && el.innerText ? el.innerText : (fullTranscript + ' ' + interimTranscript)).trim();
+       if(!text) return alert("No transcript to send.");
+       setResponse("Waiting for assistant...");
+       try{
+         const res = await fetch(API_BASE + "/api/query", {
+           method: "POST",
+           headers: { "Content-Type": "application/json" },
+           body: JSON.stringify({ prompt: text })
+         });
+         if(!res.ok){
+           const errTxt = await res.text();
+           setResponse("Error from server: " + errTxt);
+           return;
+         }
+         const data = await res.json();
+         // backend returns { "response": "..." } — accept that and keep backward compatibility
+         setResponse(data.response || data.output || "No output.");
+       }catch(err){
+         console.error(err);
+         setResponse("Network error: " + err.message);
+       }
+     }
+ 
+    function setResponse(s){
+      document.getElementById('response').innerText = s;
+    }
+ 
+    function speakResponse(){
+      const s = document.getElementById('response').innerText;
+      if(!s || s === "No response yet.") return;
+      const ut = new SpeechSynthesisUtterance(s);
+      speechSynthesis.speak(ut);
+    }
+ 
+    // Optional keyboard shortcut: Enter sends
+    window.addEventListener('keydown', (e) => {
+      if(e.key === "Enter") sendToAssistant();
+    });
+  </script>
+</body>
+</html>
